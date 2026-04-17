@@ -1,44 +1,37 @@
 """
-Production AI Agent — Kết hợp tất cả Day 12 concepts
+Production AI Agent
 
-Checklist:
-  ✅ Config từ environment (12-factor)
-  ✅ Structured JSON logging
-  ✅ API Key authentication
-  ✅ Rate limiting
-  ✅ Cost guard
-  ✅ Input validation (Pydantic)
-  ✅ Health check + Readiness probe
-  ✅ Graceful shutdown
-  ✅ Security headers
-  ✅ CORS
-  ✅ Error handling
+Phase 2 focuses on:
+  - Redis-backed conversation history
+  - OpenRouter chat completions integration
+  - One shared Redis client + HTTP client per process
+  - Readiness based on Redis availability
 """
-import os
-import time
-import signal
-import logging
-import json
-from datetime import datetime, timezone
-from collections import defaultdict, deque
-from contextlib import asynccontextmanager
+from __future__ import annotations
 
-from fastapi import FastAPI, HTTPException, Security, Depends, Request, Response
-from fastapi.security.api_key import APIKeyHeader
+import json
+import logging
+import signal
+import time
+from contextlib import asynccontextmanager
+from datetime import datetime, timezone
+from typing import Any
+
+import httpx
+import redis.asyncio as redis
+import uvicorn
+from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
-import uvicorn
 
+from app.auth import verify_api_key
 from app.config import settings
+from app.cost_guard import check_budget, record_usage
+from app.rate_limiter import check_rate_limit
 
-# Mock LLM (thay bằng OpenAI/Anthropic khi có API key)
-from utils.mock_llm import ask as llm_ask
 
-# ─────────────────────────────────────────────────────────
-# Logging — JSON structured
-# ─────────────────────────────────────────────────────────
 logging.basicConfig(
-    level=logging.DEBUG if settings.debug else logging.INFO,
+    level=getattr(logging, settings.log_level, logging.INFO),
     format='{"ts":"%(asctime)s","lvl":"%(levelname)s","msg":"%(message)s"}',
 )
 logger = logging.getLogger(__name__)
@@ -48,83 +41,197 @@ _is_ready = False
 _request_count = 0
 _error_count = 0
 
-# ─────────────────────────────────────────────────────────
-# Simple In-memory Rate Limiter
-# ─────────────────────────────────────────────────────────
-_rate_windows: dict[str, deque] = defaultdict(deque)
 
-def check_rate_limit(key: str):
-    now = time.time()
-    window = _rate_windows[key]
-    while window and window[0] < now - 60:
-        window.popleft()
-    if len(window) >= settings.rate_limit_per_minute:
-        raise HTTPException(
-            status_code=429,
-            detail=f"Rate limit exceeded: {settings.rate_limit_per_minute} req/min",
-            headers={"Retry-After": "60"},
+def log_event(level: int, event: str, **fields: Any) -> None:
+    payload = {
+        "ts": datetime.now(timezone.utc).isoformat(),
+        "level": logging.getLevelName(level),
+        "event": event,
+        **fields,
+    }
+    logger.log(level, json.dumps(payload))
+
+
+def utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def mask_connection_string(value: str) -> str:
+    if not value:
+        return ""
+    if "@" not in value:
+        return value
+    prefix, suffix = value.split("@", 1)
+    scheme = prefix.split("://", 1)[0] if "://" in prefix else "redis"
+    return f"{scheme}://***@{suffix}"
+
+
+def conversation_key(user_id: str, conversation_id: str) -> str:
+    return f"conv:{user_id}:{conversation_id}"
+
+
+def normalize_message_content(content: Any) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        text_parts: list[str] = []
+        for item in content:
+            if isinstance(item, dict) and item.get("type") == "text":
+                text_parts.append(str(item.get("text", "")))
+        return "".join(text_parts).strip()
+    return str(content or "")
+
+
+def mock_answer(question: str, history: list[dict[str, str]]) -> str:
+    turns = len([msg for msg in history if msg.get("role") == "user"])
+    return (
+        f"Mock response for: {question}\n"
+        f"Conversation context loaded: {turns} prior user messages."
+    )
+
+
+async def load_history(redis_client: redis.Redis, user_id: str, conversation_id: str) -> list[dict[str, str]]:
+    raw = await redis_client.get(conversation_key(user_id, conversation_id))
+    if not raw:
+        return []
+    try:
+        history = json.loads(raw)
+    except json.JSONDecodeError:
+        return []
+    if not isinstance(history, list):
+        return []
+
+    normalized_history: list[dict[str, str]] = []
+    for message in history:
+        if not isinstance(message, dict):
+            continue
+        role = message.get("role")
+        content = message.get("content")
+        if role in {"user", "assistant", "system"} and isinstance(content, str):
+            normalized_history.append({"role": role, "content": content})
+    return normalized_history[-settings.max_history_messages :]
+
+
+async def save_history(
+    redis_client: redis.Redis,
+    user_id: str,
+    conversation_id: str,
+    history: list[dict[str, str]],
+) -> list[dict[str, str]]:
+    trimmed_history = history[-settings.max_history_messages :]
+    await redis_client.set(
+        conversation_key(user_id, conversation_id),
+        json.dumps(trimmed_history),
+        ex=settings.conversation_ttl_seconds,
+    )
+    return trimmed_history
+
+
+async def call_openrouter(
+    http_client: httpx.AsyncClient,
+    user_id: str,
+    conversation_id: str,
+    messages: list[dict[str, str]],
+) -> tuple[str, str, dict[str, Any]]:
+    if not settings.openrouter_api_key:
+        answer = mock_answer(messages[-1]["content"], messages[:-1])
+        prompt_tokens = max(1, sum(len(msg["content"].split()) for msg in messages))
+        completion_tokens = max(1, len(answer.split()))
+        return answer, f"mock/{settings.openrouter_model}", {
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "total_tokens": prompt_tokens + completion_tokens,
+            "cost": 0.0,
+        }
+
+    headers = {
+        "Authorization": f"Bearer {settings.openrouter_api_key}",
+        "Content-Type": "application/json",
+        "HTTP-Referer": "https://railway.app",
+        "X-Title": settings.app_name,
+    }
+    payload = {
+        "model": settings.openrouter_model,
+        "messages": messages,
+        "user": user_id,
+        "session_id": conversation_id,
+    }
+
+    response = await http_client.post("/chat/completions", headers=headers, json=payload)
+    if response.status_code >= 400:
+        detail = response.text[:500]
+        log_event(
+            logging.ERROR,
+            "openrouter_error",
+            status=response.status_code,
+            user_id=user_id,
+            conversation_id=conversation_id,
+            error=detail,
         )
-    window.append(now)
+        raise HTTPException(status_code=502, detail="LLM provider request failed")
 
-# ─────────────────────────────────────────────────────────
-# Simple Cost Guard
-# ─────────────────────────────────────────────────────────
-_daily_cost = 0.0
-_cost_reset_day = time.strftime("%Y-%m-%d")
+    data = response.json()
+    choices = data.get("choices") or []
+    if not choices:
+        raise HTTPException(status_code=502, detail="LLM provider returned no choices")
 
-def check_and_record_cost(input_tokens: int, output_tokens: int):
-    global _daily_cost, _cost_reset_day
-    today = time.strftime("%Y-%m-%d")
-    if today != _cost_reset_day:
-        _daily_cost = 0.0
-        _cost_reset_day = today
-    if _daily_cost >= settings.daily_budget_usd:
-        raise HTTPException(503, "Daily budget exhausted. Try tomorrow.")
-    cost = (input_tokens / 1000) * 0.00015 + (output_tokens / 1000) * 0.0006
-    _daily_cost += cost
+    message = choices[0].get("message") or {}
+    answer = normalize_message_content(message.get("content"))
+    usage = data.get("usage") or {}
+    model = data.get("model") or settings.openrouter_model
+    return answer, model, usage
 
-# ─────────────────────────────────────────────────────────
-# Auth
-# ─────────────────────────────────────────────────────────
-api_key_header = APIKeyHeader(name="X-API-Key", auto_error=False)
 
-def verify_api_key(api_key: str = Security(api_key_header)) -> str:
-    if not api_key or api_key != settings.agent_api_key:
-        raise HTTPException(
-            status_code=401,
-            detail="Invalid or missing API key. Include header: X-API-Key: <key>",
-        )
-    return api_key
-
-# ─────────────────────────────────────────────────────────
-# Lifespan
-# ─────────────────────────────────────────────────────────
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     global _is_ready
-    logger.info(json.dumps({
-        "event": "startup",
-        "app": settings.app_name,
-        "version": settings.app_version,
-        "environment": settings.environment,
-    }))
-    time.sleep(0.1)  # simulate init
-    _is_ready = True
-    logger.info(json.dumps({"event": "ready"}))
 
-    yield
+    app.state.redis = None
+    app.state.http_client = httpx.AsyncClient(
+        base_url=settings.openrouter_base_url.rstrip("/"),
+        timeout=httpx.Timeout(30.0, connect=10.0),
+    )
+    app.state.readiness_error = None
 
-    _is_ready = False
-    logger.info(json.dumps({"event": "shutdown"}))
+    log_event(
+        logging.INFO,
+        "startup",
+        app=settings.app_name,
+        version=settings.app_version,
+        environment=settings.environment,
+    )
 
-# ─────────────────────────────────────────────────────────
-# App
-# ─────────────────────────────────────────────────────────
+    if settings.redis_url:
+        try:
+            app.state.redis = redis.from_url(settings.redis_url, decode_responses=True)
+            await app.state.redis.ping()
+            _is_ready = True
+            log_event(logging.INFO, "ready", redis_url=mask_connection_string(settings.redis_url))
+        except Exception as exc:
+            _is_ready = False
+            app.state.readiness_error = str(exc)
+            log_event(logging.ERROR, "redis_connect_failed", error=str(exc))
+    else:
+        _is_ready = False
+        app.state.readiness_error = "REDIS_URL not configured"
+        log_event(logging.WARNING, "redis_missing", error=app.state.readiness_error)
+
+    try:
+        yield
+    finally:
+        _is_ready = False
+        if app.state.http_client is not None:
+            await app.state.http_client.aclose()
+        if app.state.redis is not None:
+            await app.state.redis.aclose()
+        log_event(logging.INFO, "shutdown")
+
+
 app = FastAPI(
     title=settings.app_name,
     version=settings.app_version,
     lifespan=lifespan,
-    docs_url="/docs" if settings.environment != "production" else None,
+    docs_url="/docs" if settings.environment != "production" or settings.enable_docs else None,
     redoc_url=None,
 )
 
@@ -135,147 +242,218 @@ app.add_middleware(
     allow_headers=["Authorization", "Content-Type", "X-API-Key"],
 )
 
+
 @app.middleware("http")
 async def request_middleware(request: Request, call_next):
     global _request_count, _error_count
     start = time.time()
     _request_count += 1
+    request.state.user_id = None
+    request.state.conversation_id = None
     try:
         response: Response = await call_next(request)
-        # Security headers
-        response.headers["X-Content-Type-Options"] = "nosniff"
-        response.headers["X-Frame-Options"] = "DENY"
-        response.headers.pop("server", None)
-        duration = round((time.time() - start) * 1000, 1)
-        logger.info(json.dumps({
-            "event": "request",
-            "method": request.method,
-            "path": request.url.path,
-            "status": response.status_code,
-            "ms": duration,
-        }))
-        return response
-    except Exception as e:
+    except Exception as exc:
         _error_count += 1
+        log_event(
+            logging.ERROR,
+            "request_error",
+            method=request.method,
+            path=request.url.path,
+            user_id=getattr(request.state, "user_id", None),
+            conversation_id=getattr(request.state, "conversation_id", None),
+            error=str(exc),
+        )
         raise
 
-# ─────────────────────────────────────────────────────────
-# Models
-# ─────────────────────────────────────────────────────────
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    if "server" in response.headers:
+        del response.headers["server"]
+
+    duration_ms = round((time.time() - start) * 1000, 1)
+    log_event(
+        logging.INFO,
+        "request",
+        method=request.method,
+        path=request.url.path,
+        status=response.status_code,
+        duration_ms=duration_ms,
+        user_id=getattr(request.state, "user_id", None),
+        conversation_id=getattr(request.state, "conversation_id", None),
+    )
+    return response
+
+
 class AskRequest(BaseModel):
-    question: str = Field(..., min_length=1, max_length=2000,
-                          description="Your question for the agent")
+    user_id: str = Field(..., min_length=1, max_length=128)
+    question: str = Field(..., min_length=1, max_length=2000)
+    conversation_id: str | None = Field(default=None, max_length=128)
+
+
+class UsageResponse(BaseModel):
+    prompt_tokens: int
+    completion_tokens: int
+    total_tokens: int
+    cost_usd: float
+
 
 class AskResponse(BaseModel):
-    question: str
+    user_id: str
+    conversation_id: str
     answer: str
     model: str
-    timestamp: str
-
-# ─────────────────────────────────────────────────────────
-# Endpoints
-# ─────────────────────────────────────────────────────────
-
-@app.get("/", tags=["Info"])
-def root():
-    return {
-        "app": settings.app_name,
-        "version": settings.app_version,
-        "environment": settings.environment,
-        "endpoints": {
-            "ask": "POST /ask (requires X-API-Key)",
-            "health": "GET /health",
-            "ready": "GET /ready",
-        },
-    }
+    history_length: int
+    usage: UsageResponse
 
 
 @app.post("/ask", response_model=AskResponse, tags=["Agent"])
 async def ask_agent(
     body: AskRequest,
+    response: Response,
     request: Request,
     _key: str = Depends(verify_api_key),
 ):
-    """
-    Send a question to the AI agent.
+    if not _is_ready or request.app.state.redis is None:
+        raise HTTPException(status_code=503, detail="Service not ready")
 
-    **Authentication:** Include header `X-API-Key: <your-key>`
-    """
-    # Rate limit per API key
-    check_rate_limit(_key[:8])  # use first 8 chars as key bucket
+    conversation_id = body.conversation_id or body.user_id
+    redis_client: redis.Redis = request.app.state.redis
+    http_client: httpx.AsyncClient = request.app.state.http_client
+    request.state.user_id = body.user_id
+    request.state.conversation_id = conversation_id
 
-    # Budget check
-    input_tokens = len(body.question.split()) * 2
-    check_and_record_cost(input_tokens, 0)
+    try:
+        rate_limit_info = await check_rate_limit(redis_client, body.user_id)
+    except HTTPException as exc:
+        log_event(
+            logging.WARNING,
+            "rate_limit_rejected",
+            user_id=body.user_id,
+            conversation_id=conversation_id,
+            error=str(exc.detail),
+        )
+        raise
 
-    logger.info(json.dumps({
-        "event": "agent_call",
-        "q_len": len(body.question),
-        "client": str(request.client.host) if request.client else "unknown",
-    }))
+    response.headers["X-RateLimit-Limit"] = str(rate_limit_info["limit"])
+    response.headers["X-RateLimit-Remaining"] = str(rate_limit_info["remaining"])
+    response.headers["X-RateLimit-Reset"] = str(rate_limit_info["reset_at"])
 
-    answer = llm_ask(body.question)
+    try:
+        await check_budget(redis_client, body.user_id)
+    except HTTPException as exc:
+        log_event(
+            logging.WARNING,
+            "budget_rejected",
+            user_id=body.user_id,
+            conversation_id=conversation_id,
+            error=str(exc.detail),
+        )
+        raise
 
-    output_tokens = len(answer.split()) * 2
-    check_and_record_cost(0, output_tokens)
+    history = await load_history(redis_client, body.user_id, conversation_id)
+    messages = history + [{"role": "user", "content": body.question}]
+
+    log_event(
+        logging.INFO,
+        "agent_call",
+        user_id=body.user_id,
+        conversation_id=conversation_id,
+        history_length=len(history),
+        backend="mock" if not settings.openrouter_api_key else "openrouter",
+    )
+
+    answer, model, usage = await call_openrouter(
+        http_client=http_client,
+        user_id=body.user_id,
+        conversation_id=conversation_id,
+        messages=messages,
+    )
+
+    final_history = await save_history(
+        redis_client=redis_client,
+        user_id=body.user_id,
+        conversation_id=conversation_id,
+        history=messages + [{"role": "assistant", "content": answer}],
+    )
+
+    usage_payload = UsageResponse(
+        prompt_tokens=int(usage.get("prompt_tokens", 0) or 0),
+        completion_tokens=int(usage.get("completion_tokens", 0) or 0),
+        total_tokens=int(usage.get("total_tokens", 0) or 0),
+        cost_usd=float(usage.get("cost", 0.0) or 0.0),
+    )
+
+    budget_usage = await record_usage(
+        redis_client,
+        body.user_id,
+        prompt_tokens=usage_payload.prompt_tokens,
+        completion_tokens=usage_payload.completion_tokens,
+        total_tokens=usage_payload.total_tokens,
+        cost_usd=usage_payload.cost_usd,
+    )
+
+    log_event(
+        logging.INFO,
+        "usage_recorded",
+        user_id=body.user_id,
+        conversation_id=conversation_id,
+        cost_usd=usage_payload.cost_usd,
+        month=budget_usage["month"],
+        monthly_cost_usd=budget_usage["cost_usd"],
+        rate_limit_remaining=rate_limit_info["remaining"],
+    )
 
     return AskResponse(
-        question=body.question,
+        user_id=body.user_id,
+        conversation_id=conversation_id,
         answer=answer,
-        model=settings.llm_model,
-        timestamp=datetime.now(timezone.utc).isoformat(),
+        model=model,
+        history_length=len(final_history),
+        usage=usage_payload,
     )
 
 
 @app.get("/health", tags=["Operations"])
 def health():
-    """Liveness probe. Platform restarts container if this fails."""
-    status = "ok"
-    checks = {"llm": "mock" if not settings.openai_api_key else "openai"}
     return {
-        "status": status,
+        "status": "ok",
         "version": settings.app_version,
         "environment": settings.environment,
         "uptime_seconds": round(time.time() - START_TIME, 1),
         "total_requests": _request_count,
-        "checks": checks,
-        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "checks": {
+            "redis_configured": bool(settings.redis_url),
+            "llm": "openrouter" if settings.openrouter_api_key else "mock",
+        },
+        "timestamp": utc_now_iso(),
     }
 
 
 @app.get("/ready", tags=["Operations"])
-def ready():
-    """Readiness probe. Load balancer stops routing here if not ready."""
-    if not _is_ready:
-        raise HTTPException(503, "Not ready")
-    return {"ready": True}
+async def ready(request: Request):
+    if not _is_ready or request.app.state.redis is None:
+        raise HTTPException(status_code=503, detail=request.app.state.readiness_error or "Not ready")
+
+    try:
+        await request.app.state.redis.ping()
+    except Exception as exc:
+        request.app.state.readiness_error = str(exc)
+        raise HTTPException(status_code=503, detail="Redis not available") from exc
+
+    return {"ready": True, "timestamp": utc_now_iso()}
 
 
-@app.get("/metrics", tags=["Operations"])
-def metrics(_key: str = Depends(verify_api_key)):
-    """Basic metrics (protected)."""
-    return {
-        "uptime_seconds": round(time.time() - START_TIME, 1),
-        "total_requests": _request_count,
-        "error_count": _error_count,
-        "daily_cost_usd": round(_daily_cost, 4),
-        "daily_budget_usd": settings.daily_budget_usd,
-        "budget_used_pct": round(_daily_cost / settings.daily_budget_usd * 100, 1),
-    }
-
-
-# ─────────────────────────────────────────────────────────
-# Graceful Shutdown
-# ─────────────────────────────────────────────────────────
 def _handle_signal(signum, _frame):
-    logger.info(json.dumps({"event": "signal", "signum": signum}))
+    global _is_ready
+    _is_ready = False
+    log_event(logging.INFO, "signal", signum=signum)
+
 
 signal.signal(signal.SIGTERM, _handle_signal)
 
 
 if __name__ == "__main__":
-    logger.info(f"Starting {settings.app_name} on {settings.host}:{settings.port}")
-    logger.info(f"API Key: {settings.agent_api_key[:4]}****")
+    log_event(logging.INFO, "boot", host=settings.host, port=settings.port)
     uvicorn.run(
         "app.main:app",
         host=settings.host,

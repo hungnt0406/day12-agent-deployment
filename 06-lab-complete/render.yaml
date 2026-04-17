@@ -9,15 +9,31 @@ services:
     envVars:
       - key: ENVIRONMENT
         value: production
+      - key: LOG_LEVEL
+        value: INFO
+      - key: ENABLE_DOCS
+        value: "false"
+      - key: APP_NAME
+        value: Production AI Agent
       - key: APP_VERSION
         value: "1.0.0"
-      - key: OPENAI_API_KEY
+      - key: OPENROUTER_API_KEY
         sync: false
+      - key: OPENROUTER_MODEL
+        value: google/gemini-2.5-flash-lite
+      - key: OPENROUTER_BASE_URL
+        value: https://openrouter.ai/api/v1
       - key: AGENT_API_KEY
         generateValue: true
-      - key: JWT_SECRET
-        generateValue: true
-      - key: DAILY_BUDGET_USD
-        value: "5.0"
+      - key: MONTHLY_BUDGET_USD
+        value: "10.0"
       - key: RATE_LIMIT_PER_MINUTE
+        value: "10"
+      - key: CONVERSATION_TTL_SECONDS
+        value: "86400"
+      - key: MAX_HISTORY_MESSAGES
         value: "20"
+      - key: ALLOWED_ORIGINS
+        value: "*"
+      - key: REDIS_URL
+        sync: false
