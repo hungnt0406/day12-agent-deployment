@@ -116,5 +116,5 @@ Result:
 - `100%` production ready
 
 ## Screenshots
-![running](service-running.png)
+![running](servicerunning.png)
 
